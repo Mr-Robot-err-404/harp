@@ -12,7 +12,7 @@ rm -f /usr/local/bin/harp
 rm -f ~/Library/LaunchAgents/com.mr_robot.harp.plist
 
 echo "[reset] stripping accessibility TCC entry..."
-tccutil reset Accessibility /usr/local/bin/harp 2>/dev/null
+tccutil reset Accessibility com.mr_robot.harp 2>/dev/null
 
 echo "[reset] re-enabling stage manager..."
 defaults write com.apple.WindowManager GloballyEnabled -bool true

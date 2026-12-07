@@ -2,7 +2,6 @@ package harp
 
 import "core:fmt"
 import "core:os"
-import "core:os/os2"
 import "core:strings"
 
 PLIST_ID :: "com.mr_robot.harp"
@@ -42,15 +41,15 @@ setup :: proc() {
 }
 
 install_plist :: proc() -> bool {
-	home := os.get_env("HOME")
+	home := os.get_env("HOME", context.allocator)
 	path := strings.concatenate({home, "/Library/LaunchAgents/", PLIST_ID, ".plist"})
 	defer delete(home)
 	defer delete(path)
-	return os.write_entire_file(path, transmute([]byte)string(PLIST))
+	return os.write_entire_file(path, transmute([]byte)string(PLIST)) == nil
 }
 
 is_setup :: proc() -> bool {
-	home := os.get_env("HOME")
+	home := os.get_env("HOME", context.allocator)
 	path := strings.concatenate({home, "/Library/LaunchAgents/", PLIST_ID, ".plist"})
 	defer delete(home)
 	defer delete(path)
@@ -58,28 +57,22 @@ is_setup :: proc() -> bool {
 }
 
 launchctl_load :: proc() {
-	home := os.get_env("HOME")
+	home := os.get_env("HOME", context.allocator)
 	defer delete(home)
 	plist := strings.concatenate({home, "/Library/LaunchAgents/", PLIST_ID, ".plist"})
 	defer delete(plist)
-	uid := os2.get_uid()
+	uid := os.get_uid()
 	uid_str := fmt.tprintf("gui/%d", uid)
 	run_command({"launchctl", "bootstrap", uid_str, plist})
 }
 
 run_command :: proc(args: []string) {
-	if process, err := os2.process_start({command = args}); err == nil {
-		_, err := os2.process_wait(process)
+	if process, err := os.process_start({command = args}); err == nil {
+		_, err := os.process_wait(process)
 		switch err {
-		case os2.ERROR_NONE:
+		case os.ERROR_NONE:
 		case:
 			panic("failed to wait for process")
-		}
-		err = os2.process_close(process)
-		switch err {
-		case os2.ERROR_NONE:
-		case:
-			panic("failed to close process")
 		}
 	}
 }

@@ -5,7 +5,7 @@ import "core:os"
 import "core:strings"
 
 write_bindings :: proc(s: ^State) {
-	home := os.get_env("HOME")
+	home := os.get_env("HOME", context.allocator)
 	path := strings.join({home, "/.config/harp/bindings"}, "")
 	defer delete(home)
 	defer delete(path)
@@ -18,11 +18,11 @@ write_bindings :: proc(s: ^State) {
 		strings.write_string(&sb, string(b.bundle_id))
 		strings.write_byte(&sb, '\n')
 	}
-	os.write_entire_file(path, transmute([]byte)strings.to_string(sb))
+	_ = os.write_entire_file(path, transmute([]byte)strings.to_string(sb))
 }
 
 read_bindings :: proc(s: ^State) {
-	home := os.get_env("HOME")
+	home := os.get_env("HOME", context.allocator)
 	defer delete(home)
 	if home == "" {
 		fmt.println("[harp] HOME not set")
@@ -38,11 +38,11 @@ read_bindings :: proc(s: ^State) {
 		if err != nil {panic("failed to make harp directory")}
 	}
 	if !os.exists(path) {
-		ok := os.write_entire_file(path, []byte{})
-		if !ok {panic("failed to create bindings file")}
+		werr := os.write_entire_file(path, []byte{})
+		if werr != nil {panic("failed to create bindings file")}
 	}
-	data, ok := os.read_entire_file(path)
-	if !ok {
+	data, rerr := os.read_entire_file(path, context.allocator)
+	if rerr != nil {
 		fmt.println("[harp] no config found at", path)
 		return
 	}

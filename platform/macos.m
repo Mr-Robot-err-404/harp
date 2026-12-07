@@ -2,17 +2,50 @@
 
 #include <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include "api.h"
 
-// Private SkyLight symbols — available without SIP disabled.
-extern int SLSMainConnectionID(void);
-extern CGError SLSDisableUpdate(int cid);
-extern CGError SLSReenableUpdate(int cid);
-extern CGError _SLPSSetFrontProcessWithOptions(ProcessSerialNumber *psn,
-                                               uint32_t wid, uint32_t mode);
-extern CGError SLPSPostEventRecordTo(ProcessSerialNumber *psn, uint8_t *bytes);
+static struct {
+  int (*main_cid)(void);
+  CGError (*disable_update)(int cid);
+  CGError (*reenable_update)(int cid);
+  CGError (*set_front)(ProcessSerialNumber *psn, uint32_t wid, uint32_t mode);
+  CGError (*post_record)(ProcessSerialNumber *psn, uint8_t *bytes);
+} sl;
+
+static void sl_load(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    if (!h) {
+      fprintf(stderr, "[harp] SkyLight unavailable, using public APIs\n");
+      return;
+    }
+    sl.main_cid        = dlsym(h, "SLSMainConnectionID");
+    sl.disable_update  = dlsym(h, "SLSDisableUpdate");
+    sl.reenable_update = dlsym(h, "SLSReenableUpdate");
+    sl.set_front       = dlsym(h, "_SLPSSetFrontProcessWithOptions");
+    sl.post_record     = dlsym(h, "SLPSPostEventRecordTo");
+    if (!sl.main_cid || !sl.disable_update || !sl.reenable_update)
+      fprintf(stderr, "[harp] SkyLight update batching unavailable\n");
+    if (!sl.set_front || !sl.post_record)
+      fprintf(stderr, "[harp] SkyLight focus unavailable, falling back to NSRunningApplication\n");
+  });
+}
+
+static int sl_freeze(void) {
+  sl_load();
+  if (!sl.main_cid || !sl.disable_update || !sl.reenable_update) return -1;
+  int cid = sl.main_cid();
+  sl.disable_update(cid);
+  return cid;
+}
+
+static void sl_thaw(int cid) {
+  if (cid >= 0) sl.reenable_update(cid);
+}
 
 #define kCPSUserGenerated 0x200
 
@@ -738,11 +771,10 @@ static void snap_window_geometry(AXUIElementRef window) {
   AXValueRef pos_val  = AXValueCreate(kAXValueCGPointType, &origin);
   AXValueRef size_val = AXValueCreate(kAXValueCGSizeType,  &size);
 
-  int cid = SLSMainConnectionID();
-  SLSDisableUpdate(cid);
+  int cid = sl_freeze();
   AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos_val);
   AXUIElementSetAttributeValue(window, kAXSizeAttribute,     size_val);
-  SLSReenableUpdate(cid);
+  sl_thaw(cid);
 
   CFRelease(pos_val);
   CFRelease(size_val);
@@ -785,6 +817,22 @@ void platform_snap_window(int pid) {
 
 // ---------------------------------------------------------------------------
 
+static BOOL is_native_fullscreen(AXUIElementRef window) {
+  CFBooleanRef fs = NULL;
+  if (AXUIElementCopyAttributeValue(window, CFSTR("AXFullScreen"), (CFTypeRef *)&fs) != kAXErrorSuccess || !fs)
+    return NO;
+  BOOL on = CFBooleanGetValue(fs);
+  CFRelease(fs);
+  return on;
+}
+
+static void exit_native_fullscreen(AXUIElementRef window) {
+  if (!is_native_fullscreen(window)) return;
+  AXUIElementSetAttributeValue(window, CFSTR("AXFullScreen"), kCFBooleanFalse);
+  for (int i = 0; i < 30 && is_native_fullscreen(window); i++) usleep(50000);
+  usleep(150000);
+}
+
 static void fill_window_on_main(int pid, AXUIElementRef window) {
   // Must be called on main queue.
   // Hide loader atomically with the window snap.
@@ -806,31 +854,33 @@ static void fill_window_on_main(int pid, AXUIElementRef window) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   OSStatus psn_err = GetProcessForPID((pid_t)pid, &psn);
 #pragma clang diagnostic pop
-  if (psn_err != 0) { CFRelease(window); return; }
 
   AXValueRef pos_val  = AXValueCreate(kAXValueCGPointType, &origin);
   AXValueRef size_val = AXValueCreate(kAXValueCGSizeType, &size);
 
-  int cid = SLSMainConnectionID();
-  SLSDisableUpdate(cid);
+  int cid = sl_freeze();
 
   AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos_val);
   AXUIElementSetAttributeValue(window, kAXSizeAttribute, size_val);
 
-  _SLPSSetFrontProcessWithOptions(&psn, 0, kCPSUserGenerated);
-
-  uint8_t bytes[0xf8] = {0};
-  bytes[0x04] = 0xf8;
-  bytes[0x3a] = 0x10;
-  memset(bytes + 0x20, 0xff, 0x10);
-  bytes[0x08] = 0x01;
-  SLPSPostEventRecordTo(&psn, bytes);
-  bytes[0x08] = 0x02;
-  SLPSPostEventRecordTo(&psn, bytes);
+  if (psn_err == 0 && sl.set_front && sl.post_record) {
+    sl.set_front(&psn, 0, kCPSUserGenerated);
+    uint8_t bytes[0xf8] = {0};
+    bytes[0x04] = 0xf8;
+    bytes[0x3a] = 0x10;
+    memset(bytes + 0x20, 0xff, 0x10);
+    bytes[0x08] = 0x01;
+    sl.post_record(&psn, bytes);
+    bytes[0x08] = 0x02;
+    sl.post_record(&psn, bytes);
+  } else {
+    [[NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid]
+        activateWithOptions:NSApplicationActivateAllWindows];
+  }
 
   AXUIElementPerformAction(window, kAXRaiseAction);
 
-  SLSReenableUpdate(cid);
+  sl_thaw(cid);
 
   CFRelease(pos_val);
   CFRelease(size_val);
@@ -871,8 +921,8 @@ void platform_fill_window(int pid) {
 
     if (!window) return;
 
-    // Retain window across the dispatch boundary.
-    CFRetain(window);
+    exit_native_fullscreen(window);
+
     dispatch_async(dispatch_get_main_queue(), ^{
       fill_window_on_main(pid, window);  // releases window
     });

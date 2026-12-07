@@ -2,7 +2,7 @@ package harp
 
 import "base:runtime"
 import "core:fmt"
-import "core:os/os2"
+import os2 "core:os"
 import "core:strings"
 import "core:time"
 
