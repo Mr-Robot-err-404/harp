@@ -291,6 +291,11 @@ on_key :: proc "c" (
 			switch_to(s, s.bindings[idx].bundle_id)
 			return nil
 
+		case kVK_ANSI_Quote:
+			fmt.println("[harp] resnap")
+			on_screen_change(s)
+			return nil
+
 		case kVK_ANSI_Semicolon:
 			s.overlay.active = active_binding_idx(s)
 			s.modal = .Overlay

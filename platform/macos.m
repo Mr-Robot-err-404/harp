@@ -739,6 +739,11 @@ void platform_hide_overlay(void) {
 
 // Returns the screen best matching the given window frame (max intersection).
 // Falls back to mainScreen if no intersection found.
+static CGRect to_ax_rect(NSRect r) {
+  CGFloat primary_h = NSScreen.screens.firstObject.frame.size.height;
+  return CGRectMake(r.origin.x, primary_h - r.origin.y - r.size.height, r.size.width, r.size.height);
+}
+
 static NSScreen *screen_for_window(AXUIElementRef window) {
   CGRect win_frame = CGRectZero;
   AXValueRef frame_val = NULL;
@@ -751,7 +756,7 @@ static NSScreen *screen_for_window(AXUIElementRef window) {
   NSScreen *target = nil;
   CGFloat best_area = -1;
   for (NSScreen *s in [NSScreen screens]) {
-    CGRect intersection = CGRectIntersection(s.frame, win_frame);
+    CGRect intersection = CGRectIntersection(to_ax_rect(s.frame), win_frame);
     CGFloat area = intersection.size.width * intersection.size.height;
     if (area > best_area) {
       best_area = area;
@@ -764,7 +769,7 @@ static NSScreen *screen_for_window(AXUIElementRef window) {
 // Snap position + size of window to its current screen's visibleFrame.
 // No focus, no raise — geometry only.
 static void snap_window_geometry(AXUIElementRef window) {
-  NSRect r = screen_for_window(window).visibleFrame;
+  CGRect r = to_ax_rect(screen_for_window(window).frame);
   CGPoint origin = CGPointMake(r.origin.x, r.origin.y);
   CGSize  size   = CGSizeMake(r.size.width, r.size.height);
 
@@ -787,22 +792,24 @@ typedef void (*screen_change_cb)(void *ctx);
 static screen_change_cb g_screen_cb  = NULL;
 static void             *g_screen_ctx = NULL;
 
+static uint64_t g_screen_gen = 0;
+
+static void on_display_reconfig(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *info) {
+  (void)display;
+  (void)info;
+  if (flags & kCGDisplayBeginConfigurationFlag) return;
+  uint64_t gen = ++g_screen_gen;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    if (gen != g_screen_gen) return;
+    if (g_screen_cb) g_screen_cb(g_screen_ctx);
+  });
+}
+
 void platform_register_screen_change_handler(screen_change_cb cb, void *ctx) {
   g_screen_cb  = cb;
   g_screen_ctx = ctx;
-  [[[NSWorkspace sharedWorkspace] notificationCenter]
-      addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
-                  object:nil
-                   queue:[NSOperationQueue mainQueue]
-              usingBlock:^(NSNotification *note) { (void)note; }];
-  [[NSNotificationCenter defaultCenter]
-      addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                  object:nil
-                   queue:[NSOperationQueue mainQueue]
-              usingBlock:^(NSNotification *note) {
-                (void)note;
-                if (g_screen_cb) g_screen_cb(g_screen_ctx);
-              }];
+  [NSApplication sharedApplication];
+  CGDisplayRegisterReconfigurationCallback(on_display_reconfig, NULL);
 }
 
 void platform_snap_window(int pid) {
@@ -845,7 +852,7 @@ static void fill_window_on_main(int pid, AXUIElementRef window) {
   }
   if (!target_screen) target_screen = [NSScreen mainScreen];
 
-  NSRect r = target_screen.visibleFrame;
+  CGRect r = to_ax_rect(target_screen.frame);
   CGPoint origin = CGPointMake(r.origin.x, r.origin.y);
   CGSize size = CGSizeMake(r.size.width, r.size.height);
 
