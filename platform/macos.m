@@ -737,14 +737,7 @@ void platform_hide_overlay(void) {
 // ---------------------------------------------------------------------------
 // Screen helpers
 
-// Returns the screen best matching the given window frame (max intersection).
-// Falls back to mainScreen if no intersection found.
-static CGRect to_ax_rect(NSRect r) {
-  CGFloat primary_h = NSScreen.screens.firstObject.frame.size.height;
-  return CGRectMake(r.origin.x, primary_h - r.origin.y - r.size.height, r.size.width, r.size.height);
-}
-
-static NSScreen *screen_for_window(AXUIElementRef window) {
+static CGRect display_for_window(AXUIElementRef window) {
   CGRect win_frame = CGRectZero;
   AXValueRef frame_val = NULL;
   AXUIElementCopyAttributeValue(window, CFSTR("AXFrame"), (CFTypeRef *)&frame_val);
@@ -753,36 +746,48 @@ static NSScreen *screen_for_window(AXUIElementRef window) {
     CFRelease(frame_val);
   }
 
-  NSScreen *target = nil;
+  CGDirectDisplayID ids[16];
+  uint32_t n = 0;
+  CGGetActiveDisplayList(16, ids, &n);
+  CGRect best = CGDisplayBounds(CGMainDisplayID());
   CGFloat best_area = -1;
-  for (NSScreen *s in [NSScreen screens]) {
-    CGRect intersection = CGRectIntersection(to_ax_rect(s.frame), win_frame);
-    CGFloat area = intersection.size.width * intersection.size.height;
-    if (area > best_area) {
-      best_area = area;
-      target = s;
-    }
+  for (uint32_t i = 0; i < n; i++) {
+    CGRect b = CGDisplayBounds(ids[i]);
+    CGRect x = CGRectIntersection(b, win_frame);
+    CGFloat area = CGRectIsNull(x) ? 0 : x.size.width * x.size.height;
+    if (area > best_area) { best_area = area; best = b; }
   }
-  return target ?: [NSScreen mainScreen];
+  return best;
+}
+
+static CGRect display_under_cursor(void) {
+  CGEventRef e = CGEventCreate(NULL);
+  CGPoint p = CGEventGetLocation(e);
+  CFRelease(e);
+  CGDirectDisplayID id;
+  uint32_t n = 0;
+  if (CGGetDisplaysWithPoint(p, 1, &id, &n) == kCGErrorSuccess && n > 0) return CGDisplayBounds(id);
+  return CGDisplayBounds(CGMainDisplayID());
+}
+
+static void set_frame(AXUIElementRef window, CGRect r) {
+  CGPoint origin = r.origin;
+  CGSize size = r.size;
+  AXValueRef pos_val  = AXValueCreate(kAXValueCGPointType, &origin);
+  AXValueRef size_val = AXValueCreate(kAXValueCGSizeType, &size);
+  AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos_val);
+  AXUIElementSetAttributeValue(window, kAXSizeAttribute, size_val);
+  AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos_val);
+  CFRelease(pos_val);
+  CFRelease(size_val);
 }
 
 // Snap position + size of window to its current screen's visibleFrame.
 // No focus, no raise — geometry only.
 static void snap_window_geometry(AXUIElementRef window) {
-  CGRect r = to_ax_rect(screen_for_window(window).frame);
-  CGPoint origin = CGPointMake(r.origin.x, r.origin.y);
-  CGSize  size   = CGSizeMake(r.size.width, r.size.height);
-
-  AXValueRef pos_val  = AXValueCreate(kAXValueCGPointType, &origin);
-  AXValueRef size_val = AXValueCreate(kAXValueCGSizeType,  &size);
-
   int cid = sl_freeze();
-  AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos_val);
-  AXUIElementSetAttributeValue(window, kAXSizeAttribute,     size_val);
+  set_frame(window, display_for_window(window));
   sl_thaw(cid);
-
-  CFRelease(pos_val);
-  CFRelease(size_val);
 }
 
 // ---------------------------------------------------------------------------
@@ -845,16 +850,7 @@ static void fill_window_on_main(int pid, AXUIElementRef window) {
   // Hide loader atomically with the window snap.
   if (g_loader) [g_loader orderOut:nil];
 
-  NSPoint mouse = [NSEvent mouseLocation];
-  NSScreen *target_screen = nil;
-  for (NSScreen *s in [NSScreen screens]) {
-    if (NSMouseInRect(mouse, s.frame, NO)) { target_screen = s; break; }
-  }
-  if (!target_screen) target_screen = [NSScreen mainScreen];
-
-  CGRect r = to_ax_rect(target_screen.frame);
-  CGPoint origin = CGPointMake(r.origin.x, r.origin.y);
-  CGSize size = CGSizeMake(r.size.width, r.size.height);
+  CGRect r = display_under_cursor();
 
   ProcessSerialNumber psn = {0, 0};
 #pragma clang diagnostic push
@@ -862,13 +858,9 @@ static void fill_window_on_main(int pid, AXUIElementRef window) {
   OSStatus psn_err = GetProcessForPID((pid_t)pid, &psn);
 #pragma clang diagnostic pop
 
-  AXValueRef pos_val  = AXValueCreate(kAXValueCGPointType, &origin);
-  AXValueRef size_val = AXValueCreate(kAXValueCGSizeType, &size);
-
   int cid = sl_freeze();
 
-  AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos_val);
-  AXUIElementSetAttributeValue(window, kAXSizeAttribute, size_val);
+  set_frame(window, r);
 
   if (psn_err == 0 && sl.set_front && sl.post_record) {
     sl.set_front(&psn, 0, kCPSUserGenerated);
@@ -889,8 +881,6 @@ static void fill_window_on_main(int pid, AXUIElementRef window) {
 
   sl_thaw(cid);
 
-  CFRelease(pos_val);
-  CFRelease(size_val);
   CFRelease(window);
 }
 
